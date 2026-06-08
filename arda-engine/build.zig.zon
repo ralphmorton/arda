@@ -1,0 +1,8 @@
+.{
+    .name = .arda_engine,
+    .version = "0.0.1",
+    .dependencies = .{},
+    .minimum_zig_version = "0.17.0-dev.135+9df02121d",
+    .paths = .{""},
+    .fingerprint = 0x9958ff4cfb1f336d,
+}
