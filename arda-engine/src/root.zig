@@ -3,6 +3,7 @@ pub const c = @import("c");
 pub const tasks = @import("tasks.zig");
 pub const ecs = @import("ecs.zig");
 pub const assets = @import("asset.zig");
+pub const math = @import("math.zig");
 pub const render = @import("render.zig");
 pub const Time = @import("time.zig").Time;
 
@@ -23,6 +24,11 @@ pub const Engine = struct {
     scheduler: *tasks.Scheduler,
     ecs_: *ecs.Ecs,
     asset_server: *assets.Server,
+    file_source: *assets.FileSource,
+    proc_source: *render.mesh.ProcSource,
+    proc_mesh_loader: *render.mesh.ProcMeshLoader,
+    gltf_loader: *render.loaders.GltfLoader,
+    image_loader: *render.loaders.ImageLoader,
     phases: CompiledPhases,
     last_tick_ns: i96 = 0,
 
@@ -65,26 +71,71 @@ pub const Engine = struct {
         asset_server.* = try .init(io, allocator, scheduler);
         errdefer asset_server.deinit();
 
+        const file_source = try allocator.create(assets.FileSource);
+        errdefer allocator.destroy(file_source);
+
+        file_source.* = .{};
+        asset_server.registerSource("file", assets.FileSource, file_source);
+
+        // Procedural meshes (proc://cube.mesh etc.) flow through the
+        // same handle machinery as file-loaded assets.
+        const proc_source = try allocator.create(render.mesh.ProcSource);
+        errdefer allocator.destroy(proc_source);
+
+        proc_source.* = .{};
+        asset_server.registerSource("proc", render.mesh.ProcSource, proc_source);
+
+        const proc_mesh_loader = try allocator.create(render.mesh.ProcMeshLoader);
+        errdefer allocator.destroy(proc_mesh_loader);
+
+        proc_mesh_loader.* = .{};
+        asset_server.registerLoader(render.MeshAsset, "mesh", render.mesh.ProcMeshLoader, proc_mesh_loader);
+
+        const gltf_loader = try allocator.create(render.loaders.GltfLoader);
+        errdefer allocator.destroy(gltf_loader);
+
+        gltf_loader.* = .{};
+        asset_server.registerLoader(render.MeshAsset, "gltf", render.loaders.GltfLoader, gltf_loader);
+        asset_server.registerLoader(render.MeshAsset, "glb", render.loaders.GltfLoader, gltf_loader);
+
+        const image_loader = try allocator.create(render.loaders.ImageLoader);
+        errdefer allocator.destroy(image_loader);
+
+        image_loader.* = .{};
+        for ([_][]const u8{ "png", "jpg", "jpeg", "bmp", "tga", "hdr" }) |ext| {
+            asset_server.registerLoader(render.TextureAsset, ext, render.loaders.ImageLoader, image_loader);
+        }
+
         // Builtin resources
         try ecs_.addResource(Shutdown, .{});
         try ecs_.addResource(Time, .{
             .fixed = .{ .delta = params.fixed_dt },
             .max_frame_dt = params.max_frame_dt,
         });
+        try ecs_.addResource(assets.AssetServer, .{ .ptr = asset_server });
         var gpu = try render.Gpu.init(window);
         ecs_.addResource(render.Gpu, gpu) catch |e| {
             gpu.deinit();
             return e;
         };
 
-        // Temporary triangle resource so theres something
-        // on screen.
+        // Render resources, all registered before phase compile so
+        // systems' access bits resolve (P3 of the plan).
+        try ecs_.addResource(render.RenderSettings, params.render);
+        try ecs_.addResource(render.FrameArena, render.FrameArena.init(allocator));
+
         const gpu_ptr = ecs_.getResource(render.Gpu).?;
-        var tri = try render.triangle.Triangle.init(gpu_ptr, gpu_ptr.surface_format);
-        ecs_.addResource(render.triangle.Triangle, tri) catch |e| {
-            tri.deinit();
+        var renderer = render.Renderer.init(io, allocator, gpu_ptr, params.render);
+        ecs_.addResource(render.Renderer, renderer) catch |e| {
+            renderer.deinit();
             return e;
         };
+
+        // Kick the authored environment load (IBL bakes when ready).
+        if (params.render.environment_url) |env_url| {
+            ecs_.getResource(render.Renderer).?.env_handle =
+                asset_server.load(render.TextureAsset, env_url);
+        }
 
         const phases = try CompiledPhases.init(io, allocator, scheduler, ecs_, &params.phases);
 
@@ -96,15 +147,22 @@ pub const Engine = struct {
             .scheduler = scheduler,
             .ecs_ = ecs_,
             .asset_server = asset_server,
+            .file_source = file_source,
+            .proc_source = proc_source,
+            .proc_mesh_loader = proc_mesh_loader,
+            .gltf_loader = gltf_loader,
+            .image_loader = image_loader,
             .phases = phases,
         };
     }
 
     pub fn deinit(self: *Self) void {
-        // Note: ECS must be deinited before the window
-        // is destroyed, as the ECS will destroy all its
-        // registered resources, including render resources
-        // that refer to the window.
+        // Order matters:
+        // - ECS deinit drops handle-holding components and render
+        //   resources, so it must run before the asset server's
+        //   slots==0 assert and before the window is destroyed.
+        // - The asset server's registered sources/loaders are
+        //   engine-owned allocations, freed after server deinit.
         self.phases.deinit();
         self.ecs_.deinit();
         self.asset_server.deinit();
@@ -112,6 +170,11 @@ pub const Engine = struct {
 
         self.allocator.destroy(self.ecs_);
         self.allocator.destroy(self.asset_server);
+        self.allocator.destroy(self.file_source);
+        self.allocator.destroy(self.proc_source);
+        self.allocator.destroy(self.proc_mesh_loader);
+        self.allocator.destroy(self.gltf_loader);
+        self.allocator.destroy(self.image_loader);
 
         c.SDL_DestroyWindow(self.window);
         c.SDL_Quit();
@@ -147,6 +210,9 @@ pub const Engine = struct {
 
     fn tick(self: *Self) void {
         const time = self.ecs_.getResource(Time).?;
+
+        // Per-tick scratch dies here, before any system can run.
+        self.ecs_.getResource(render.FrameArena).?.reset();
 
         // Update real clock
         const now: i96 = std.Io.Clock.real.now(self.io).nanoseconds;
@@ -197,6 +263,7 @@ pub const EngineParams = struct {
     height: u16,
     fixed_dt: f64 = 1.0 / 60.0,
     max_frame_dt: f64 = 4.0 / 60.0,
+    render: render.RenderSettings = .{},
     phases: EnginePhases,
 };
 

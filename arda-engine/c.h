@@ -3,3 +3,5 @@
 #include <SDL3/SDL_metal.h>
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
+#include <cgltf.h>
+#include <stb_image.h>

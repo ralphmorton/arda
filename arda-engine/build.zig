@@ -45,7 +45,9 @@ pub fn build(b: *std.Build) void {
         },
     });
     if (lib_path) |p| engine.addLibraryPath(.{ .cwd_relative = p });
+    if (include_path) |p| engine.addSystemIncludePath(.{ .cwd_relative = p });
 
+    engine.addCSourceFile(.{ .file = b.path("src/c/impl.c") });
     engine.linkSystemLibrary("SDL3", .{});
     engine.linkSystemLibrary("wgpu_native", .{});
 
@@ -62,7 +64,9 @@ pub fn build(b: *std.Build) void {
         },
     });
     if (lib_path) |p| tests_mod.addLibraryPath(.{ .cwd_relative = p });
+    if (include_path) |p| tests_mod.addSystemIncludePath(.{ .cwd_relative = p });
 
+    tests_mod.addCSourceFile(.{ .file = b.path("src/c/impl.c") });
     tests_mod.linkSystemLibrary("SDL3", .{});
     tests_mod.linkSystemLibrary("wgpu_native", .{});
 

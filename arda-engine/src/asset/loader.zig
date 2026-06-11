@@ -112,6 +112,26 @@ pub const Loader = struct {
 pub const LoadContext = struct {
     allocator: std.mem.Allocator,
     server: *Server,
+    // The URL the asset was loaded from (e.g. "file://a/b.gltf"),
+    // so loaders can resolve relative sub-asset references. Empty
+    // for contexts constructed outside the server pipeline.
+    url: []const u8 = "",
+
+    // Resolve a reference relative to this asset's URL directory:
+    // "file://models/x.gltf" + "tex/a.png" -> "file://models/tex/a.png".
+    // Caller owns the returned slice.
+    pub fn resolve(self: *const LoadContext, allocator: std.mem.Allocator, ref: []const u8) []u8 {
+        // Already a full URL?
+        if (std.mem.indexOf(u8, ref, "://") != null) {
+            return allocator.dupe(u8, ref) catch @panic("OOM");
+        }
+
+        const dir_end = std.mem.lastIndexOfScalar(u8, self.url, '/') orelse {
+            return allocator.dupe(u8, ref) catch @panic("OOM");
+        };
+
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.url[0..dir_end], ref }) catch @panic("OOM");
+    }
 };
 
 // The result of a loader parsing an asset's bytes. The bytes were already

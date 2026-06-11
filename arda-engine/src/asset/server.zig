@@ -257,6 +257,38 @@ pub const Server = struct {
         return handle;
     }
 
+    // Insert an already-built asset, bypassing the source/loader
+    // pipeline. The payload must have been allocated with this
+    // server's allocator (`create(T)`); ownership transfers to the
+    // server. The handle is immediately `ready`. Useful for
+    // procedural assets built in code (e.g. materials).
+    pub fn insert(self: *Self, comptime T: type, payload: *T) a.Handle(T) {
+        const id = self.head.fetchAdd(1, .monotonic);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        // Synthetic unique URL so the slot machinery (which keys
+        // url -> handle) stays consistent.
+        const url = std.fmt.allocPrint(self.allocator, "mem://{d}.asset", .{id}) catch @panic("OOM");
+
+        const data = self.allocator.create(a.AssetSlot) catch @panic("OOM");
+        data.* = a.AssetSlot.init(T, id, url);
+        data.payload.store(payload, .release);
+        data.state.store(.ready, .release);
+
+        const raw = a.RawHandle.init(self.allocator, .{ .server = self, .id = id }) catch {
+            @panic("handle initialization failed");
+        };
+
+        self.slots.put(id, data) catch @panic("OOM");
+        const entry = self.urls.getOrPut(url) catch @panic("OOM");
+        entry.key_ptr.* = url;
+        entry.value_ptr.* = raw;
+
+        return a.Handle(T){ .raw = raw };
+    }
+
     // Destroy the asset with the specified ID. This is not
     // called directly by users, but instead by handle's
     // on last deinit.
@@ -395,6 +427,8 @@ fn load(data: ?*anyopaque) void {
     var lctx = LoadContext{
         .allocator = ctx.server.allocator,
         .server = ctx.server,
+        // The slot outlives the load (the chain holds a handle).
+        .url = ctx.slot.url,
     };
 
     switch (ctx.loader.load(&lctx, ctx.bytes)) {
@@ -1211,4 +1245,47 @@ test "Server.deinit frees a loader that defines no deinit" {
     server.registerLoader(MeshAsset, "obj", MeshLoader, &mesh);
     // testing.allocator flags a leak if the box isn't freed, and Loader.deinit
     // must tolerate a null deinit vtable.
+}
+
+test "insert publishes a ready asset and round-trips through handles" {
+    const sched = try Scheduler.init(testing.allocator, testing.io);
+    defer sched.deinit();
+    var server = try Server.init(testing.io, testing.allocator, sched);
+    defer server.deinit();
+
+    const payload = try testing.allocator.create(TestAsset);
+    payload.* = .{ .n = 7 };
+
+    const h = server.insert(TestAsset, payload);
+    switch (h.get()) {
+        .ready => |p| try testing.expectEqual(@as(i32, 7), p.n),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Retained copies behave like any other handle.
+    const h2 = h.retain();
+    try testing.expectEqual(h.raw.ptr, h2.raw.ptr);
+    try testing.expectEqual(@as(usize, 1), slotCount(&server));
+
+    h2.deinit();
+    h.deinit();
+    // Slot (and payload, via deinit_payload) destroyed on last drop;
+    // testing.allocator catches any leak.
+    try testing.expectEqual(@as(usize, 0), slotCount(&server));
+}
+
+test "LoadContext.resolve: relative refs resolve against the asset URL" {
+    var ctx = LoadContext{
+        .allocator = testing.allocator,
+        .server = undefined,
+        .url = "file://models/town/house.gltf",
+    };
+
+    const rel = ctx.resolve(testing.allocator, "textures/wall.png");
+    defer testing.allocator.free(rel);
+    try testing.expectEqualStrings("file://models/town/textures/wall.png", rel);
+
+    const abs = ctx.resolve(testing.allocator, "pak://other.png");
+    defer testing.allocator.free(abs);
+    try testing.expectEqualStrings("pak://other.png", abs);
 }

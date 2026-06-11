@@ -35,12 +35,40 @@ pub const Vec3 = extern struct {
         return .{ .x = x, .y = y, .z = z };
     }
 
+    pub fn splat(v: f32) Self {
+        return .init(v, v, v);
+    }
+
     pub fn dot(a: Self, b: Self) f32 {
         return (a.x * b.x) + (a.y * b.y) + (a.z * b.z);
     }
 
+    pub fn add(a: Self, b: Self) Self {
+        return .init(a.x + b.x, a.y + b.y, a.z + b.z);
+    }
+
     pub fn sub(a: Self, b: Self) Self {
         return .init(a.x - b.x, a.y - b.y, a.z - b.z);
+    }
+
+    pub fn scale(a: Self, s: f32) Self {
+        return .init(a.x * s, a.y * s, a.z * s);
+    }
+
+    pub fn neg(a: Self) Self {
+        return .init(-a.x, -a.y, -a.z);
+    }
+
+    pub fn lerp(a: Self, b: Self, t: f32) Self {
+        return a.add(b.sub(a).scale(t));
+    }
+
+    pub fn min(a: Self, b: Self) Self {
+        return .init(@min(a.x, b.x), @min(a.y, b.y), @min(a.z, b.z));
+    }
+
+    pub fn max(a: Self, b: Self) Self {
+        return .init(@max(a.x, b.x), @max(a.y, b.y), @max(a.z, b.z));
     }
 
     pub fn cross(a: Self, b: Self) Self {
@@ -139,6 +167,37 @@ pub const Quat = extern struct {
             a.z + (bs.z - a.z) * t,
             a.w + (bs.w - a.w) * t,
         ).normalize();
+    }
+
+    // Rotation that orients -Z along `forward` with +Y near `up`
+    // (the camera convention: forward is where the camera looks).
+    pub fn lookRotation(forward: Vec3, up: Vec3) Self {
+        const z = forward.neg().normalize();
+        const x = up.cross(z).normalize();
+        const y = z.cross(x);
+        return fromBasis(x, y, z);
+    }
+
+    // Quaternion from an orthonormal basis given as the columns of
+    // a rotation matrix (Shepperd's method). With columns x, y, z
+    // the matrix entry m[row][col] reads: m00=x.x m01=y.x m02=z.x,
+    // m10=x.y m11=y.y m12=z.y, m20=x.z m21=y.z m22=z.z.
+    pub fn fromBasis(x: Vec3, y: Vec3, z: Vec3) Self {
+        const trace = x.x + y.y + z.z;
+
+        if (trace > 0) {
+            const s = 2.0 * @sqrt(trace + 1.0);
+            return .init((y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, s / 4.0);
+        } else if (x.x > y.y and x.x > z.z) {
+            const s = 2.0 * @sqrt(1.0 + x.x - y.y - z.z);
+            return .init(s / 4.0, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s);
+        } else if (y.y > z.z) {
+            const s = 2.0 * @sqrt(1.0 + y.y - x.x - z.z);
+            return .init((y.x + x.y) / s, s / 4.0, (z.y + y.z) / s, (z.x - x.z) / s);
+        } else {
+            const s = 2.0 * @sqrt(1.0 + z.z - x.x - y.y);
+            return .init((z.x + x.z) / s, (z.y + y.z) / s, s / 4.0, (x.y - y.x) / s);
+        }
     }
 
     // Rotation matrix for this quaternion. Column-major,
@@ -257,6 +316,34 @@ pub const Mat4 = extern struct {
         return m;
     }
 
+    // RH orthographic projection, WebGPU clip depth [0,1], reverse-Z
+    // (near plane -> 1, far plane -> 0) to match the perspective
+    // convention. Used for directional-light cascades.
+    pub fn orthoReverseZ(l: f32, r: f32, b: f32, t: f32, near: f32, far: f32) Self {
+        var m = Self.zero();
+        m.c[0].x = 2.0 / (r - l);
+        m.c[1].y = 2.0 / (t - b);
+        m.c[2].z = 1.0 / (far - near);
+        m.c[3].x = -(r + l) / (r - l);
+        m.c[3].y = -(t + b) / (t - b);
+        m.c[3].z = far / (far - near);
+        m.c[3].w = 1.0;
+        return m;
+    }
+
+    // Transform a point (w=1) and divide through by w. Used for
+    // unprojecting NDC corners via an inverse view-projection.
+    pub fn mulPoint(m: Self, p: Vec3) Vec3 {
+        const v = m.mulVec4(.init(p.x, p.y, p.z, 1.0));
+        return .init(v.x / v.w, v.y / v.w, v.z / v.w);
+    }
+
+    // Transform a direction (w=0), no perspective divide.
+    pub fn mulDir(m: Self, d: Vec3) Vec3 {
+        const v = m.mulVec4(.init(d.x, d.y, d.z, 0.0));
+        return .init(v.x, v.y, v.z);
+    }
+
     // Inverse-transpose of the upper-left 3x3, returned as a Mat4 (the GPU
     // `normal_mat`). The columns are the adjugate cross-products over det,
     // which equals inverse-transpose and is correct under non-uniform scale.
@@ -368,6 +455,27 @@ test "Mat4.lookAtRH: eye maps to the view-space origin" {
     try expectVec4(Vec4.init(0, 0, 0, 1), view.mulVec4(Vec4.init(eye.x, eye.y, eye.z, 1)), 1e-5);
 }
 
+test "Quat.lookRotation: forward -Z is identity" {
+    const q = Quat.lookRotation(Vec3.init(0, 0, -1), Vec3.init(0, 1, 0));
+    try testing.expectApproxEqAbs(@as(f32, 1.0), @abs(q.w), 1e-5);
+}
+
+test "Quat.lookRotation: camera local -Z maps onto the forward dir" {
+    const fwd = Vec3.init(1, -0.5, 2).normalize();
+    const q = Quat.lookRotation(fwd, Vec3.init(0, 1, 0));
+    const m = q.toMat4();
+    // Local -Z transformed into world space must equal `fwd`.
+    const out = m.mulVec4(Vec4.init(0, 0, -1, 0));
+    try testing.expectApproxEqAbs(fwd.x, out.x, 1e-5);
+    try testing.expectApproxEqAbs(fwd.y, out.y, 1e-5);
+    try testing.expectApproxEqAbs(fwd.z, out.z, 1e-5);
+    // And the rotation matches lookAtRH's inverse rotation.
+    const view = Mat4.lookAtRH(Vec3.init(0, 0, 0), fwd, Vec3.init(0, 1, 0));
+    const world = view.inverse();
+    try testing.expectApproxEqAbs(world.c[0].x, m.c[0].x, 1e-4);
+    try testing.expectApproxEqAbs(world.c[2].y, m.c[2].y, 1e-4);
+}
+
 test "Quat.fromAxisAngle: 90deg about Z maps +X to +Y" {
     const q = Quat.fromAxisAngle(Vec3.init(0, 0, 1), std.math.pi / 2.0);
     const r = q.toMat4().mulVec4(Vec4.init(1, 0, 0, 0));
@@ -378,6 +486,44 @@ test "Mat4.fromTRS: translation and scale" {
     const m = Mat4.fromTRS(Vec3.init(5, 6, 7), Quat.identity(), Vec3.init(2, 3, 4));
     try expectVec4(Vec4.init(5, 6, 7, 1), m.mulVec4(Vec4.init(0, 0, 0, 1)), 1e-6);
     try expectVec4(Vec4.init(2, 3, 4, 0), m.mulVec4(Vec4.init(1, 1, 1, 0)), 1e-6);
+}
+
+test "Mat4.orthoReverseZ: near -> 1, far -> 0, centre -> origin" {
+    const p = Mat4.orthoReverseZ(-10, 10, -5, 5, 1.0, 100.0);
+    // RH view space: the camera looks down -Z, so the near plane is z=-1.
+    const near_clip = p.mulVec4(Vec4.init(0, 0, -1.0, 1));
+    try testing.expectApproxEqAbs(@as(f32, 1.0), near_clip.z, 1e-6);
+    const far_clip = p.mulVec4(Vec4.init(0, 0, -100.0, 1));
+    try testing.expectApproxEqAbs(@as(f32, 0.0), far_clip.z, 1e-6);
+    const corner = p.mulVec4(Vec4.init(10, 5, -1.0, 1));
+    try testing.expectApproxEqAbs(@as(f32, 1.0), corner.x, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), corner.y, 1e-6);
+}
+
+test "Mat4.mulPoint: unprojects NDC corners through an inverse view-proj" {
+    const view = Mat4.lookAtRH(Vec3.init(0, 0, 5), Vec3.init(0, 0, 0), Vec3.init(0, 1, 0));
+    const proj = Mat4.perspectiveReverseZ(std.math.pi / 2.0, 1.0, 0.5);
+    const inv_vp = proj.mul(view).inverse();
+    // NDC z=1 is the near plane under reverse-Z; the centre of the near
+    // plane sits `near` in front of the eye along -Z (i.e. world z=4.5).
+    const p = inv_vp.mulPoint(Vec3.init(0, 0, 1));
+    try testing.expectApproxEqAbs(@as(f32, 0.0), p.x, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), p.y, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 4.5), p.z, 1e-4);
+}
+
+test "Vec3 helpers: add/scale/lerp/min/max" {
+    const a = Vec3.init(1, 2, 3);
+    const b = Vec3.init(5, 4, 3);
+    const s = a.add(b.scale(2.0));
+    try testing.expectApproxEqAbs(@as(f32, 11), s.x, 1e-6);
+    const l = a.lerp(b, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 3), l.x, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 3), l.y, 1e-6);
+    const mn = a.min(b);
+    const mx = a.max(b);
+    try testing.expectApproxEqAbs(@as(f32, 1), mn.x, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 5), mx.x, 1e-6);
 }
 
 test "Mat4.normalMatrix: inverts non-uniform scale on normals" {

@@ -48,6 +48,15 @@ pub const ComponentPool = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        // Components still live at pool teardown must be deinited
+        // (insert/remove already do this), or components owning
+        // resources (e.g. asset handles) leak them.
+        if (self.vtable.deinit) |f| {
+            for (0..self.entities.items.len) |i| {
+                f(self.data.ptr + (i * self.vtable.size));
+            }
+        }
+
         self.sparse.deinit(self.allocator);
         self.entities.deinit(self.allocator);
         self.allocator.free(self.unaligned_data);
@@ -466,4 +475,23 @@ test "ComponentPool reuses dense storage" {
     }
 
     try testing.expectEqual(ComponentPool.INITIAL_DATA_CAP, pool.data_cap);
+}
+
+test "ComponentPool deinit runs component deinit on live components" {
+    const EntityAllocator = @import("entity.zig").EntityAllocator;
+    var entity_allocator = try EntityAllocator.init(testing.allocator, 8);
+    defer entity_allocator.deinit();
+
+    var pool = try ComponentPool.init(testing.allocator, ComponentVTable.of(TestComponent));
+
+    var m1 = false;
+    var m2 = false;
+    pool.insert(entity_allocator.alloc(), &TestComponent{ .value = 1, .deinitMarker = &m1 });
+    pool.insert(entity_allocator.alloc(), &TestComponent{ .value = 2, .deinitMarker = &m2 });
+
+    // Components still live at pool teardown must be deinited, or
+    // resource-owning components (e.g. asset handles) leak.
+    pool.deinit();
+    try testing.expect(m1);
+    try testing.expect(m2);
 }
